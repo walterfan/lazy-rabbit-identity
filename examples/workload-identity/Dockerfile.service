@@ -1,0 +1,25 @@
+FROM golang:1.25-alpine AS builder
+
+RUN apk add --no-cache git ca-certificates
+
+WORKDIR /app
+
+# Copy go.mod and go.sum first for better caching
+COPY go.mod go.sum* ./
+RUN go mod download || true
+
+# Copy all source code
+COPY . .
+
+# Build the specified service
+ARG SERVICE_PATH=./cmd/identity-server
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /service ${SERVICE_PATH}
+
+# ─── Runtime ───
+FROM alpine:3.20
+
+RUN apk add --no-cache ca-certificates curl
+
+COPY --from=builder /service /service
+
+ENTRYPOINT ["/service"]

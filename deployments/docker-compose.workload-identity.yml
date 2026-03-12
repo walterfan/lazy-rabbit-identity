@@ -1,0 +1,156 @@
+version: "3.9"
+
+services:
+  # ─── PostgreSQL for SPIRE Server + Identity Server ───
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: spire
+      POSTGRES_PASSWORD: spire-secret
+      POSTGRES_DB: spire
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spire -d spire"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    networks:
+      - spire-net
+
+  # ─── SPIRE Server ───
+  spire-server:
+    image: ghcr.io/spiffe/spire-server:1.11.0
+    command:
+      - -config
+      - /opt/spire/conf/server/server.conf
+    volumes:
+      - ./spire/server/server.conf:/opt/spire/conf/server/server.conf:ro
+      - spire-server-data:/opt/spire/data/server
+      - spire-server-socket:/tmp/spire-server/private
+    ports:
+      - "8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/opt/spire/bin/spire-server", "healthcheck", "-socketPath", "/tmp/spire-server/private/api.sock"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      - spire-net
+
+  # ─── SPIRE Agent ───
+  spire-agent:
+    image: ghcr.io/spiffe/spire-agent:1.11.0
+    command:
+      - -config
+      - /opt/spire/conf/agent/agent.conf
+    volumes:
+      - ./spire/agent/agent.conf:/opt/spire/conf/agent/agent.conf:ro
+      - spire-agent-data:/opt/spire/data/agent
+      - spire-agent-socket:/tmp/spire-agent/public
+      - spire-server-socket:/tmp/spire-server/private:ro
+      - agent-bootstrap:/opt/spire/conf/agent
+    depends_on:
+      spire-server:
+        condition: service_healthy
+    # The agent is started by setup.sh after join token is generated
+    # We use a custom entrypoint that waits for bootstrap.crt
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "Waiting for bootstrap certificate..."
+        while [ ! -f /opt/spire/conf/agent/bootstrap.crt ]; do
+          sleep 1
+        done
+        echo "Waiting for join token..."
+        while [ ! -f /opt/spire/conf/agent/join-token ]; do
+          sleep 1
+        done
+        JOIN_TOKEN=$$(cat /opt/spire/conf/agent/join-token)
+        echo "Starting SPIRE Agent with join token..."
+        exec /opt/spire/bin/spire-agent run \
+          -config /opt/spire/conf/agent/agent.conf \
+          -joinToken "$$JOIN_TOKEN"
+    pid: "host"
+    networks:
+      - spire-net
+
+  # ─── Identity Server (REST API for managing workload entries) ───
+  identity-server:
+    build:
+      context: ../..
+      dockerfile: examples/workload-identity/Dockerfile.service
+      args:
+        SERVICE_PATH: ./cmd/identity-server
+    environment:
+      DATABASE_URL: "postgres://spire:spire-secret@postgres:5432/spire?sslmode=disable"
+      SPIRE_SERVER_SOCKET: "/tmp/spire-server/private/api.sock"
+      LISTEN_ADDR: ":8080"
+      TRUST_DOMAIN: "lazy-rabbit-studio.top"
+    ports:
+      - "8080:8080"
+    volumes:
+      - spire-server-socket:/tmp/spire-server/private:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      spire-server:
+        condition: service_healthy
+    networks:
+      - spire-net
+
+  # ─── Service A (mTLS client) ───
+  service-a:
+    build:
+      context: ../..
+      dockerfile: examples/workload-identity/Dockerfile.service
+      args:
+        SERVICE_PATH: ./examples/workload-identity/service-a
+    environment:
+      SPIFFE_ENDPOINT_SOCKET: "unix:///tmp/spire-agent/public/api.sock"
+      SERVICE_B_ADDR: "service-b:8443"
+      TRUST_DOMAIN: "lazy-rabbit-studio.top"
+    volumes:
+      - spire-agent-socket:/tmp/spire-agent/public:ro
+    depends_on:
+      - spire-agent
+      - service-b
+    networks:
+      - spire-net
+
+  # ─── Service B (mTLS server) ───
+  service-b:
+    build:
+      context: ../..
+      dockerfile: examples/workload-identity/Dockerfile.service
+      args:
+        SERVICE_PATH: ./examples/workload-identity/service-b
+    environment:
+      SPIFFE_ENDPOINT_SOCKET: "unix:///tmp/spire-agent/public/api.sock"
+      LISTEN_ADDR: ":8443"
+      TRUST_DOMAIN: "lazy-rabbit-studio.top"
+    volumes:
+      - spire-agent-socket:/tmp/spire-agent/public:ro
+    depends_on:
+      - spire-agent
+    networks:
+      - spire-net
+
+volumes:
+  postgres-data:
+  spire-server-data:
+  spire-server-socket:
+  spire-agent-data:
+  spire-agent-socket:
+  agent-bootstrap:
+
+networks:
+  spire-net:
+    driver: bridge
