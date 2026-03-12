@@ -48,9 +48,6 @@ services:
   # ─── SPIRE Agent ───
   spire-agent:
     image: ghcr.io/spiffe/spire-agent:1.11.0
-    command:
-      - -config
-      - /opt/spire/conf/agent/agent.conf
     volumes:
       - ./spire/agent/agent.conf:/opt/spire/conf/agent/agent.conf:ro
       - spire-agent-data:/opt/spire/data/agent
@@ -60,8 +57,6 @@ services:
     depends_on:
       spire-server:
         condition: service_healthy
-    # The agent is started by setup.sh after join token is generated
-    # We use a custom entrypoint that waits for bootstrap.crt
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
