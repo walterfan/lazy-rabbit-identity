@@ -1,0 +1,41 @@
+# ============================================================
+# Lazy Rabbit Identity — Local Development Configuration
+# ============================================================
+# Environment variables override these values.
+# Mapping: server.port -> SERVER_PORT, database.url -> DATABASE_URL, etc.
+# ============================================================
+
+server:
+  port: 8080
+  read_timeout: 15s
+  write_timeout: 15s
+  idle_timeout: 60s
+
+database:
+  url: postgres://identity:identity-secret@localhost:5432/identity?sslmode=disable
+  max_open_conns: 20
+  max_idle_conns: 5
+  conn_max_lifetime: 5m
+
+jwt:
+  issuer: https://identity.lazy-rabbit-studio.top
+  audience: lazy-rabbit-identity
+  access_token_ttl: 15m
+  refresh_token_ttl: 168h
+  private_key_path: configs/keys/private.pem
+
+openfga:
+  api_url: http://localhost:8081
+  store_id: ""
+
+spire:
+  agent_socket: /tmp/spire-agent/public/api.sock
+  server_socket: /tmp/spire-server/private/api.sock
+  trust_domain: lazy-rabbit-studio.top
+
+log:
+  level: info
+  format: json
+
+migrations:
+  dir: migrations

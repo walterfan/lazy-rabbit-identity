@@ -1,0 +1,225 @@
+# ============================================================
+# Lazy Rabbit Identity — Full Stack Docker Compose
+# ============================================================
+# Services:
+#   - postgres:         PostgreSQL 16 (shared database server)
+#   - openfga-migrate:  OpenFGA database migration (one-shot)
+#   - openfga:          OpenFGA authorization server
+#   - spire-server:     SPIRE Server for workload identity
+#   - spire-agent:      SPIRE Agent for workload attestation
+#   - identity-server:  Lazy Rabbit Identity API server
+#   - keycloak:         Keycloak OIDC provider
+#
+# Usage:
+#   docker compose -f deployments/docker-compose.yml up -d
+# ============================================================
+
+services:
+  # ─── PostgreSQL 16 (shared database) ───
+  postgres:
+    image: postgres:16-alpine
+    container_name: lri-postgres
+    environment:
+      POSTGRES_USER: identity
+      POSTGRES_PASSWORD: identity-secret
+      POSTGRES_DB: identity
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init-multi-db.sql:/docker-entrypoint-initdb.d/01-init-multi-db.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U identity -d identity"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    networks:
+      - identity-net
+    restart: unless-stopped
+
+  # ─── OpenFGA Database Migration (one-shot) ───
+  openfga-migrate:
+    image: openfga/openfga:v1.8.2
+    container_name: lri-openfga-migrate
+    command: migrate
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: "postgres://identity:identity-secret@postgres:5432/openfga?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - identity-net
+    restart: "no"
+
+  # ─── OpenFGA Authorization Server ───
+  openfga:
+    image: openfga/openfga:v1.8.2
+    container_name: lri-openfga
+    command: run
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: "postgres://identity:identity-secret@postgres:5432/openfga?sslmode=disable"
+      OPENFGA_HTTP_ADDR: "0.0.0.0:8080"
+      OPENFGA_GRPC_ADDR: "0.0.0.0:8081"
+      OPENFGA_PLAYGROUND_ENABLED: "true"
+    ports:
+      - "8081:8080"
+      - "8082:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      openfga-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - identity-net
+    restart: unless-stopped
+
+  # ─── SPIRE Server ───
+  spire-server:
+    image: ghcr.io/spiffe/spire-server:1.11.0
+    container_name: lri-spire-server
+    command:
+      - -config
+      - /opt/spire/conf/server/server.conf
+    volumes:
+      - ./spire/server/server.conf:/opt/spire/conf/server/server.conf:ro
+      - spire-server-data:/opt/spire/data/server
+      - spire-server-socket:/tmp/spire-server/private
+    ports:
+      - "8083:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/opt/spire/bin/spire-server", "healthcheck", "-socketPath", "/tmp/spire-server/private/api.sock"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      - identity-net
+    restart: unless-stopped
+
+  # ─── SPIRE Agent ───
+  spire-agent:
+    image: ghcr.io/spiffe/spire-agent:1.11.0
+    container_name: lri-spire-agent
+    volumes:
+      - ./spire/agent/agent.conf:/opt/spire/conf/agent/agent.conf:ro
+      - spire-agent-data:/opt/spire/data/agent
+      - spire-agent-socket:/tmp/spire-agent/public
+      - spire-server-socket:/tmp/spire-server/private:ro
+      - agent-bootstrap:/opt/spire/conf/agent
+    depends_on:
+      spire-server:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "Waiting for bootstrap certificate..."
+        while [ ! -f /opt/spire/conf/agent/bootstrap.crt ]; do
+          sleep 1
+        done
+        echo "Waiting for join token..."
+        while [ ! -f /opt/spire/conf/agent/join-token ]; do
+          sleep 1
+        done
+        JOIN_TOKEN=$$(cat /opt/spire/conf/agent/join-token)
+        echo "Starting SPIRE Agent with join token..."
+        exec /opt/spire/bin/spire-agent run \
+          -config /opt/spire/conf/agent/agent.conf \
+          -joinToken "$$JOIN_TOKEN"
+    pid: "host"
+    networks:
+      - identity-net
+    restart: unless-stopped
+
+  # ─── Lazy Rabbit Identity Server ───
+  identity-server:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: lri-identity-server
+    environment:
+      DATABASE_URL: "postgres://identity:identity-secret@postgres:5432/identity?sslmode=disable"
+      LISTEN_ADDR: ":8080"
+      SPIRE_SERVER_SOCKET: "/tmp/spire-server/private/api.sock"
+      TRUST_DOMAIN: "lazy-rabbit-studio.top"
+      OPENFGA_API_URL: "http://openfga:8080"
+      JWT_ISSUER: "https://identity.lazy-rabbit-studio.top"
+      JWT_AUDIENCE: "lazy-rabbit-identity"
+      LOG_LEVEL: "info"
+      LOG_FORMAT: "json"
+      MIGRATIONS_DIR: "/app/migrations"
+      DEV_BOOTSTRAP: "true"
+    ports:
+      - "8080:8080"
+    volumes:
+      - spire-server-socket:/tmp/spire-server/private:ro
+      - spire-agent-socket:/tmp/spire-agent/public:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      openfga:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - identity-net
+    restart: unless-stopped
+
+  # ─── Keycloak OIDC Provider ───
+  keycloak:
+    image: quay.io/keycloak/keycloak:24.0
+    container_name: lri-keycloak
+    command: start-dev
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: "jdbc:postgresql://postgres:5432/keycloak"
+      KC_DB_USERNAME: identity
+      KC_DB_PASSWORD: identity-secret
+      KC_HTTP_PORT: "8180"
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin-secret
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "8180:8180"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8180 && echo -e 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && cat <&3 | grep -q '200'"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+    networks:
+      - identity-net
+    restart: unless-stopped
+
+# ─── Volumes ───
+volumes:
+  postgres-data:
+  spire-server-data:
+  spire-server-socket:
+  spire-agent-data:
+  spire-agent-socket:
+  agent-bootstrap:
+
+# ─── Networks ───
+networks:
+  identity-net:
+    driver: bridge
+    name: lazy-rabbit-identity-net

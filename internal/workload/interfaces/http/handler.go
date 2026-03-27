@@ -6,6 +6,8 @@ import (
 	"net/http"
 
 	"github.com/gorilla/mux"
+	apperrors "github.com/walterfan/lazy-rabbit-identity/internal/shared/errors"
+	"github.com/walterfan/lazy-rabbit-identity/internal/shared/middleware"
 	"github.com/walterfan/lazy-rabbit-identity/internal/workload/application"
 )
 
@@ -52,11 +54,14 @@ func (h *Handler) CreateEntry(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
+	if orgID, ok := requestOrgScope(r); ok {
+		req.PrincipalOrgID = orgID
+	}
 
 	resp, err := h.service.CreateEntry(r.Context(), req)
 	if err != nil {
 		log.Printf("[HTTP] CreateEntry error: %v", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeAppError(w, err)
 		return
 	}
 
@@ -66,11 +71,15 @@ func (h *Handler) CreateEntry(w http.ResponseWriter, r *http.Request) {
 // ListEntries handles GET /v1/workload-entries
 func (h *Handler) ListEntries(w http.ResponseWriter, r *http.Request) {
 	orgId := r.URL.Query().Get("org_id")
+	principalOrgID := ""
+	if scopedOrgID, ok := requestOrgScope(r); ok {
+		principalOrgID = scopedOrgID
+	}
 
-	entries, err := h.service.ListEntries(r.Context(), orgId)
+	entries, err := h.service.ListEntries(r.Context(), orgId, principalOrgID)
 	if err != nil {
 		log.Printf("[HTTP] ListEntries error: %v", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeAppError(w, err)
 		return
 	}
 
@@ -87,11 +96,7 @@ func (h *Handler) GetEntry(w http.ResponseWriter, r *http.Request) {
 	entry, err := h.service.GetEntry(r.Context(), id)
 	if err != nil {
 		log.Printf("[HTTP] GetEntry error: %v", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if entry == nil {
-		writeError(w, http.StatusNotFound, "workload entry not found")
+		writeAppError(w, err)
 		return
 	}
 
@@ -104,7 +109,7 @@ func (h *Handler) RevokeEntry(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.service.RevokeEntry(r.Context(), id); err != nil {
 		log.Printf("[HTTP] RevokeEntry error: %v", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeAppError(w, err)
 		return
 	}
 
@@ -125,7 +130,7 @@ func (h *Handler) CreateTrustDomain(w http.ResponseWriter, r *http.Request) {
 	resp, err := h.service.CreateTrustDomain(r.Context(), req)
 	if err != nil {
 		log.Printf("[HTTP] CreateTrustDomain error: %v", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeAppError(w, err)
 		return
 	}
 
@@ -137,7 +142,7 @@ func (h *Handler) ListTrustDomains(w http.ResponseWriter, r *http.Request) {
 	domains, err := h.service.ListTrustDomains(r.Context())
 	if err != nil {
 		log.Printf("[HTTP] ListTrustDomains error: %v", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeAppError(w, err)
 		return
 	}
 
@@ -157,4 +162,16 @@ func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 
 func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
+}
+
+func requestOrgScope(r *http.Request) (string, bool) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok || claims.OrgID == "" {
+		return "", false
+	}
+	return claims.OrgID, true
+}
+
+func writeAppError(w http.ResponseWriter, err error) {
+	writeError(w, apperrors.HTTPStatus(err), apperrors.PublicMessage(err))
 }

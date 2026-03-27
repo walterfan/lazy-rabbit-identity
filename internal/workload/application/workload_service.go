@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	authzDomain "github.com/walterfan/lazy-rabbit-identity/internal/authorization/domain"
+	apperrors "github.com/walterfan/lazy-rabbit-identity/internal/shared/errors"
 	"github.com/walterfan/lazy-rabbit-identity/internal/workload/domain"
 	"github.com/walterfan/lazy-rabbit-identity/internal/workload/infrastructure/spire"
 )
@@ -15,13 +17,14 @@ import (
 
 // CreateWorkloadEntryRequest is the input DTO for creating a workload entry
 type CreateWorkloadEntryRequest struct {
-	SpiffeId    string            `json:"spiffe_id"`
-	ParentId    string            `json:"parent_id"`
-	Selectors   []SelectorDTO     `json:"selectors"`
-	TrustDomain string            `json:"trust_domain"`
-	TTLSeconds  int               `json:"ttl_seconds"`
-	DnsNames    []string          `json:"dns_names"`
-	OrgId       string            `json:"org_id"`
+	SpiffeId       string        `json:"spiffe_id"`
+	ParentId       string        `json:"parent_id"`
+	Selectors      []SelectorDTO `json:"selectors"`
+	TrustDomain    string        `json:"trust_domain"`
+	TTLSeconds     int           `json:"ttl_seconds"`
+	DnsNames       []string      `json:"dns_names"`
+	OrgId          string        `json:"org_id"`
+	PrincipalOrgID string        `json:"-"`
 }
 
 // SelectorDTO is the DTO for a workload selector
@@ -70,6 +73,11 @@ type WorkloadService struct {
 	entryRepo   domain.WorkloadEntryRepository
 	domainRepo  domain.TrustDomainRepository
 	spireClient *spire.Client
+	authzWriter workloadAuthzWriter
+}
+
+type workloadAuthzWriter interface {
+	WriteTuples(ctx context.Context, writes []authzDomain.Tuple, deletes []authzDomain.Tuple) error
 }
 
 // NewWorkloadService creates a new WorkloadService
@@ -77,23 +85,34 @@ func NewWorkloadService(
 	entryRepo domain.WorkloadEntryRepository,
 	domainRepo domain.TrustDomainRepository,
 	spireClient *spire.Client,
+	authzWriter workloadAuthzWriter,
 ) *WorkloadService {
 	return &WorkloadService{
 		entryRepo:   entryRepo,
 		domainRepo:  domainRepo,
 		spireClient: spireClient,
+		authzWriter: authzWriter,
 	}
 }
 
 // CreateEntry registers a new workload entry in both local DB and SPIRE Server
 func (s *WorkloadService) CreateEntry(ctx context.Context, req CreateWorkloadEntryRequest) (*WorkloadEntryResponse, error) {
+	var err error
+	req, err = normalizeCreateEntryRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	if req.OrgId == "" {
+		return nil, apperrors.ErrValidation.WithMessage("org_id is required")
+	}
+
 	// 1. Validate trust domain exists
 	td, err := s.domainRepo.FindByName(domain.TrustDomain(req.TrustDomain))
 	if err != nil {
 		return nil, fmt.Errorf("find trust domain: %w", err)
 	}
 	if td == nil {
-		return nil, fmt.Errorf("trust domain %q not found", req.TrustDomain)
+		return nil, apperrors.ErrNotFound.WithMessage("trust domain not found")
 	}
 
 	// 2. Convert selectors
@@ -138,6 +157,10 @@ func (s *WorkloadService) CreateEntry(ctx context.Context, req CreateWorkloadEnt
 		return nil, fmt.Errorf("persist workload entry: %w", err)
 	}
 
+	if err := s.syncEntryAuthorization(ctx, entry, false); err != nil {
+		return nil, fmt.Errorf("sync workload authorization: %w", err)
+	}
+
 	// 6. Publish domain event (in-process for MVP)
 	event := domain.WorkloadEntryCreated{
 		EntryID:   entry.ID,
@@ -158,15 +181,19 @@ func (s *WorkloadService) GetEntry(ctx context.Context, id string) (*WorkloadEnt
 		return nil, fmt.Errorf("find workload entry: %w", err)
 	}
 	if entry == nil {
-		return nil, nil
+		return nil, apperrors.ErrNotFound.WithMessage("workload entry not found")
 	}
 	return toEntryResponse(entry), nil
 }
 
 // ListEntries lists all workload entries, optionally filtered by org
-func (s *WorkloadService) ListEntries(ctx context.Context, orgId string) ([]*WorkloadEntryResponse, error) {
+func (s *WorkloadService) ListEntries(ctx context.Context, requestedOrgID, principalOrgID string) ([]*WorkloadEntryResponse, error) {
+	orgId, err := scopeOrgID(requestedOrgID, principalOrgID)
+	if err != nil {
+		return nil, err
+	}
+
 	var entries []*domain.WorkloadEntry
-	var err error
 
 	if orgId != "" {
 		entries, err = s.entryRepo.FindByOrgId(orgId)
@@ -191,7 +218,7 @@ func (s *WorkloadService) RevokeEntry(ctx context.Context, id string) error {
 		return fmt.Errorf("find workload entry: %w", err)
 	}
 	if entry == nil {
-		return fmt.Errorf("workload entry %s not found", id)
+		return apperrors.ErrNotFound.WithMessage("workload entry not found")
 	}
 
 	// 1. Revoke in domain
@@ -209,6 +236,10 @@ func (s *WorkloadService) RevokeEntry(ctx context.Context, id string) error {
 	// 3. Update in local DB
 	if err := s.entryRepo.Update(entry); err != nil {
 		return fmt.Errorf("update workload entry: %w", err)
+	}
+
+	if err := s.syncEntryAuthorization(ctx, entry, true); err != nil {
+		return fmt.Errorf("remove workload authorization: %w", err)
 	}
 
 	// 4. Publish domain event
@@ -288,4 +319,45 @@ func toTrustDomainResponse(e *domain.TrustDomainEntry) *TrustDomainResponse {
 		Status:         e.Status,
 		CreatedAt:      e.CreatedAt,
 	}
+}
+
+func (s *WorkloadService) syncEntryAuthorization(ctx context.Context, entry *domain.WorkloadEntry, delete bool) error {
+	if s.authzWriter == nil || entry.OrgId == "" {
+		return nil
+	}
+
+	tuple := authzDomain.Tuple{
+		User:     "organization:" + entry.OrgId,
+		Relation: "organization",
+		Object:   "workload_entry:" + entry.ID,
+	}
+
+	if delete {
+		return s.authzWriter.WriteTuples(ctx, nil, []authzDomain.Tuple{tuple})
+	}
+	return s.authzWriter.WriteTuples(ctx, []authzDomain.Tuple{tuple}, nil)
+}
+
+func normalizeCreateEntryRequest(req CreateWorkloadEntryRequest) (CreateWorkloadEntryRequest, error) {
+	if req.PrincipalOrgID == "" {
+		return req, nil
+	}
+	if req.OrgId == "" {
+		req.OrgId = req.PrincipalOrgID
+		return req, nil
+	}
+	if req.OrgId != req.PrincipalOrgID {
+		return CreateWorkloadEntryRequest{}, apperrors.ErrForbidden.WithMessage("org_id must match the authenticated organization")
+	}
+	return req, nil
+}
+
+func scopeOrgID(requestedOrgID, principalOrgID string) (string, error) {
+	if principalOrgID == "" {
+		return requestedOrgID, nil
+	}
+	if requestedOrgID != "" && requestedOrgID != principalOrgID {
+		return "", apperrors.ErrForbidden.WithMessage("org_id must match the authenticated organization")
+	}
+	return principalOrgID, nil
 }
